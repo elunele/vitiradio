@@ -8,8 +8,14 @@
       "url": "https://radio1-rtvc.flumotion.cloud/playlist.m3u8",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "08:00", "end": "10:00" },
-        { "start": "11:00", "end": "12:00" }
+        {
+          "start": "08:00",
+          "end": "10:00"
+        },
+        {
+          "start": "11:00",
+          "end": "12:00"
+        }
       ]
     },
     {
@@ -19,9 +25,18 @@
         {
           "start": "07:00",
           "end": "09:00",
-          "days": ["lun", "mar", "mie", "jue", "vie"]
+          "days": [
+            "lun",
+            "mar",
+            "mie",
+            "jue",
+            "vie"
+          ]
         },
-        { "start": "11:00", "end": "12:00" }
+        {
+          "start": "11:00",
+          "end": "12:00"
+        }
       ]
     },
     {
@@ -29,41 +44,54 @@
       "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/SER_MAS_TENERIFE.mp3",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "11:30", "end": "12:30" }
+        {
+          "start": "11:30",
+          "end": "12:30"
+        }
       ]
     },
-
- {
+    {
       "name": "Radio Sintonia",
       "url": "https://eu1.lhdserver.es:8055/stream",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "08:30", "end": "13:00" }
+        {
+          "start": "08:30",
+          "end": "13:00"
+        }
       ]
     },
- {
+    {
       "name": "Lancelot",
       "url": "https://5c0956165db0b.streamlock.net/radio/lancelot.stream_aac/playlist.m3u8",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "08:00", "end": "13:00" }
+        {
+          "start": "08:00",
+          "end": "13:00"
+        }
       ]
     },
- {
+    {
       "name": "COPE Las Palmas",
       "url": "https://laspalmas-mas-copesedes-flucast.flumotion.com/copesedes/laspalmas-mas.mp3.m3u",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "08:00", "end": "13:00" }
+        {
+          "start": "08:00",
+          "end": "13:00"
+        }
       ]
     },
-
     {
       "name": "Radio Nacional",
-      "url": "https://d111.rndfnk.com/star/crtve/rne1/cnr/mp3/128/stream.mp3?cid=01GEM7WW889Z7NBVAXACGMQY4H&sid=2S6AqKN8kZI8Wpaq8FrFs1klGzy&token=oxg5zyeqm45Gudmao8sNmt6BRKFSDNCZO3bRZfCOzGs&tvf=zcVoazOubhdkMTExLnJuZGZuay5jb20",
+      "url": "https://dispatcher.rndfnk.com/crtve/rne1/cnr/mp3/128",
       "segment_minutes": 30,
       "schedule": [
-        { "start": "06:00", "end": "14:00" }
+        {
+          "start": "06:00",
+          "end": "14:00"
+        }
       ]
     }
   ]

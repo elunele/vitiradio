@@ -21,16 +21,16 @@ def check_pyinstaller():
 
 def run_build():
     here = Path(__file__).parent.resolve()
-    sep = ";" if sys.platform == "win32" else ":"
+
 
     args = [
         sys.executable, "-m", "PyInstaller",
         "--onefile",                    # Un solo .exe
         "--windowed",                   # SIN consola (GUI pura, no abre terminal negra)
         "--name", "RadioRecorder",
-        # Incluir ficheros de datos necesarios
-        "--add-data", f"{here / 'radio_recorder.py'}{sep}.",
-        "--add-data", f"{here / 'config.json'}{sep}.",
+        # NOTA: radio_recorder.py NO va como --add-data (PyInstaller lo
+        # empaqueta como módulo al importarlo la GUI). config.json tampoco:
+        # la app lo lee del directorio de trabajo, junto al .exe.
         # Imports ocultos necesarios para customtkinter
         "--hidden-import", "customtkinter",
         "--hidden-import", "PIL",

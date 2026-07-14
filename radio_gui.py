@@ -191,11 +191,33 @@ class StationCard(ctk.CTkFrame):
             self._stop_manual()
 
     def _start_manual(self):
+        # Duración opcional (vacío o cancelar = grabar hasta pulsar DETENER)
+        dlg = ctk.CTkInputDialog(
+            title=f"Grabar ahora — {self.state.name}",
+            text="Duración en minutos\n(vacío = hasta que pulses DETENER):",
+        )
+        raw = (dlg.get_input() or "").strip()
+        end_time = None
+        if raw:
+            try:
+                minutes = int(raw)
+                if minutes <= 0:
+                    raise ValueError
+                end_time = datetime.now() + timedelta(minutes=minutes)
+            except ValueError:
+                messagebox.showerror("Error", "La duración debe ser un número entero de minutos.")
+                return
+
         self._manual_active = True
         self.btn_record.configure(text="⏹ DETENER", fg_color=C_MUTED, hover_color=C_RED)
         if self.state.station:
-            self.state.station.start()
-        self.log_cb(f"▶ Grabación manual iniciada: {self.state.name}")
+            self.state.station.manual_mode = True
+            self.state.station.start(end_time=end_time)
+        if end_time:
+            self.log_cb(f"▶ Grabación manual iniciada: {self.state.name} "
+                        f"(hasta {end_time.strftime('%H:%M')})")
+        else:
+            self.log_cb(f"▶ Grabación manual iniciada: {self.state.name}")
 
     def _stop_manual(self):
         self._manual_active = False
@@ -204,6 +226,7 @@ class StationCard(ctk.CTkFrame):
         def _do():
             if self.state.station:
                 self.state.station.stop()
+                self.state.station.manual_mode = False
 
         threading.Thread(target=_do, daemon=True).start()
         self.log_cb(f"⏹ Grabación manual detenida: {self.state.name}")
@@ -226,8 +249,17 @@ class StationCard(ctk.CTkFrame):
         s = self.state
         is_rec = s.is_recording()
 
+        # La grabación manual terminó sola (duración cumplida) → resetear botón
+        if self._manual_active and not is_rec:
+            self._manual_active = False
+            if s.station:
+                s.station.manual_mode = False
+            self.btn_record.configure(text="▶ GRABAR AHORA", fg_color=C_ACCENT,
+                                      hover_color="#b02a2e")
+            self.log_cb(f"⏹ Grabación manual finalizada: {s.name}")
+
         # Detectar reintento activo
-        is_retrying = (s.station and s.station._retry_count > 0 and not is_rec)
+        is_retrying = (s.station and s.station.retry_count > 0 and not is_rec)
 
         # Color del indicador + texto de estado
         if is_rec:
@@ -238,7 +270,7 @@ class StationCard(ctk.CTkFrame):
             self.configure(border_color=C_GREEN)
         elif is_retrying:
             color = C_ACCENT2
-            r = s.station._retry_count
+            r = s.station.retry_count
             status_txt = f"↻ REINTENTANDO ({r}/10)"
             self.configure(border_color=C_ACCENT2)
         elif s.status == "error":
@@ -259,37 +291,34 @@ class StationCard(ctk.CTkFrame):
 
         # Contadores desde el objeto RadioStation
         if s.station:
-            segs = s.station._total_segments
-            retries = s.station._retry_count
+            segs = s.station.total_segments
+            retries = s.station.retry_count
             self._sv_segments.set(f"{segs}" + (f"  ⚠{retries}" if retries > 0 else ""))
 
             # Tamaño: suma ficheros finales + el .tmp.ts activo (HLS en curso)
             if s.station.output_dir.exists():
                 total = sum(f.stat().st_size for f in s.station.output_dir.glob(f"*.{s.audio_format}"))
-                # Para HLS, añadir el .ts activo que aún no se ha convertido
-                if is_rec and s.station._current_recorder:
-                    ts = s.station._current_recorder._ts_path()
-                    if ts.exists():
-                        total += ts.stat().st_size
+                ts = s.station.active_temp_file() if is_rec else None
+                if ts:
+                    total += ts.stat().st_size
                 self._sv_size.set(f"{total / 1024 / 1024:.1f} MB")
 
-            # Fichero actual: mostrar .tmp.ts mientras HLS graba, luego el .mp3
-            last = s.station._last_segment_path
+            # Fichero actual: mostrar progreso del .tmp.ts mientras HLS graba
+            last = s.station.last_segment_path
             if last:
-                if is_rec and s.station._current_recorder:
-                    ts = s.station._current_recorder._ts_path()
-                    if ts.exists():
-                        size_kb = ts.stat().st_size // 1024
-                        self._sv_file.set(f"↳ {last.name}  [{size_kb} KB grabados]")
-                    else:
-                        self._sv_file.set(f"↳ {last.name}")
+                ts = s.station.active_temp_file() if is_rec else None
+                if ts:
+                    size_kb = ts.stat().st_size // 1024
+                    self._sv_file.set(f"↳ {last.name}  [{size_kb} KB grabados]")
                 else:
                     self._sv_file.set(f"↳ {last.name}")
 
-        # Progreso del segmento actual (basado en tiempo real, fiable para HLS y HTTP)
-        if is_rec and s.station and s.station._segment_start_time:
-            elapsed = time.time() - s.station._segment_start_time
-            progress = min(elapsed / (s.segment_minutes * 60), 1.0)
+        # Progreso del segmento actual (usa la duración REAL planificada,
+        # que puede ser menor que segment_minutes en el último tramo)
+        if is_rec and s.station and s.station.segment_start_time:
+            planned = s.station.segment_planned_secs or (s.segment_minutes * 60)
+            elapsed = time.time() - s.station.segment_start_time
+            progress = min(elapsed / max(planned, 1), 1.0)
             self.progress.set(progress)
             self.progress.configure(progress_color=C_GREEN if progress < 0.9 else C_YELLOW)
         else:
@@ -659,7 +688,7 @@ class RadioRecorderApp(ctk.CTk):
         for pill in self._summary_pills:
             s = pill._state_ref
             is_rec = s.is_recording()
-            is_retrying = (s.station and s.station._retry_count > 0 and not is_rec)
+            is_retrying = (s.station and s.station.retry_count > 0 and not is_rec)
 
             if is_rec:
                 tick = int(time.time() * 2) % 2
@@ -724,7 +753,7 @@ class RadioRecorderApp(ctk.CTk):
 
         self._rebuild_cards()
         self._log(f"✅ Config cargada: {path.name} ({len(self._states)} emisoras)")
-        self.title(f"📻 Viti Radio")
+        self.title("📻 Viti Radio")
 
     def _save_config(self):
         path = filedialog.asksaveasfilename(
@@ -840,19 +869,17 @@ class RadioRecorderApp(ctk.CTk):
 
         # Detectar fallos para el log (sin resetear el contador, la tarjeta lo muestra)
         for st in self._states:
-            if st.station and hasattr(st.station, '_last_retry_logged'):
-                current = st.station._retry_count
+            if st.station:
+                current = st.station.retry_count
                 if current > 0 and current != st.station._last_retry_logged:
                     self._log(f"⚠️  {st.name}: reintentando conexión ({current}/10)…")
                 st.station._last_retry_logged = current
-            elif st.station:
-                st.station._last_retry_logged = 0
 
         # Stats globales en footer
         total_active = sum(1 for s in self._states if s.is_recording())
         total_retrying = sum(
             1 for s in self._states
-            if s.station and s.station._retry_count > 0 and not s.is_recording()
+            if s.station and s.station.retry_count > 0 and not s.is_recording()
         )
         footer_parts = [f"{total_active} grabando", f"{len(self._states)} configuradas"]
         if total_retrying:

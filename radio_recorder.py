@@ -59,6 +59,15 @@ MIN_FILE_GROWTH_BYTES = 4096       # Bytes mínimos que debe crecer el fichero p
 FFMPEG_TIMEOUT_CONNECT = 15        # Segundos de timeout de conexión para ffmpeg
 OUTPUT_DIR = Path("grabaciones")   # Directorio de salida por defecto
 
+# Codecs de re-codificación por extensión de salida (HLS y fallback HTTP)
+CODEC_ARGS = {
+    ".mp3":  ["-acodec", "libmp3lame", "-b:a", "128k", "-f", "mp3"],
+    ".aac":  ["-acodec", "aac",        "-b:a", "128k", "-f", "adts"],
+    ".m4a":  ["-acodec", "aac",        "-b:a", "128k"],
+    ".ogg":  ["-acodec", "libvorbis",  "-b:a", "128k", "-f", "ogg"],
+    ".flac": ["-acodec", "flac",       "-f", "flac"],
+}
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CLASES PRINCIPALES
@@ -101,8 +110,19 @@ class SegmentRecorder:
             return self._build_command_hls()
         return self._build_command_http()
 
-    def _build_command_http(self) -> list[str]:
-        """Comando para streams HTTP/Icecast normales."""
+    def _build_command_http(self, reencode: bool = False) -> list[str]:
+        """
+        Comando para streams HTTP/Icecast normales.
+        reencode=False → '-c copy' (sin pérdida, rápido).
+        reencode=True  → re-codifica al codec de la extensión de salida
+                         (fallback cuando el codec del stream no encaja
+                         con el contenedor, p.ej. stream AAC → .mp3).
+        """
+        ext = self.output_path.suffix.lower()
+        if reencode:
+            audio_args = CODEC_ARGS.get(ext, ["-acodec", "aac", "-b:a", "128k"])
+        else:
+            audio_args = ["-c", "copy"]
         return [
             "ffmpeg", "-y",
             "-reconnect", "1",
@@ -111,7 +131,7 @@ class SegmentRecorder:
             "-timeout", str(FFMPEG_TIMEOUT_CONNECT * 1_000_000),
             "-i", self.url,
             "-t", str(self.duration_seconds),
-            "-c", "copy",
+            *audio_args,
             "-vn",
             str(self.output_path),
         ]
@@ -154,12 +174,7 @@ class SegmentRecorder:
             return False
 
         ext = self.output_path.suffix.lower()
-        codec_args = {
-            ".mp3":  ["-acodec", "libmp3lame", "-b:a", "128k", "-f", "mp3"],
-            ".aac":  ["-acodec", "aac",        "-b:a", "128k", "-f", "adts"],
-            ".m4a":  ["-acodec", "aac",        "-b:a", "128k"],
-            ".ogg":  ["-acodec", "libvorbis",  "-b:a", "128k", "-f", "ogg"],
-        }.get(ext, ["-acodec", "aac", "-b:a", "128k"])
+        codec_args = CODEC_ARGS.get(ext, ["-acodec", "aac", "-b:a", "128k"])
 
         cmd = ["ffmpeg", "-y", "-i", str(ts), "-vn", "-ac", "2", "-ar", "44100",
                *codec_args, str(self.output_path)]
@@ -218,16 +233,32 @@ class SegmentRecorder:
                 return self._convert_ts_to_final()
             else:
                 # HTTP/Icecast: ffmpeg sale solo al cumplirse -t
+                start_t = time.time()
                 while self.process.poll() is None:
                     if self.stop_event.is_set():
                         self._kill_process()
                         return False
                     time.sleep(1)
                 retcode = self.process.returncode
-                if retcode != 0:
-                    tail = "\n".join(self._stderr_lines[-5:])
-                    logger.debug(f"ffmpeg salió con código {retcode}: {tail}")
-                return retcode == 0
+                if retcode == 0:
+                    return True
+
+                tail = "\n".join(self._stderr_lines[-5:])
+                logger.debug(f"ffmpeg salió con código {retcode}: {tail}")
+
+                # Fallo casi inmediato con fichero vacío → probablemente el
+                # codec del stream no encaja con el contenedor de salida
+                # (-c copy). Reintentar UNA vez re-codificando.
+                elapsed = time.time() - start_t
+                out_size = self.output_path.stat().st_size if self.output_path.exists() else 0
+                if elapsed < 30 and out_size < MIN_FILE_GROWTH_BYTES:
+                    self.output_path.unlink(missing_ok=True)
+                    logger.warning(
+                        f"⚠️  Copia directa falló ({self.output_path.suffix}); "
+                        "reintentando con re-codificación…"
+                    )
+                    return self._record_http_reencode(popen_kw)
+                return False
 
         except FileNotFoundError:
             logger.error("❌ ffmpeg no encontrado.")
@@ -238,6 +269,28 @@ class SegmentRecorder:
 
     def terminate(self):
         self._kill_process()
+
+    def _record_http_reencode(self, popen_kw: dict) -> bool:
+        """Segundo intento HTTP re-codificando (fallback de record())."""
+        self._stderr_lines.clear()
+        cmd = self._build_command_http(reencode=True)
+        try:
+            self.process = subprocess.Popen(cmd, **popen_kw)
+            if self.process.stderr:
+                threading.Thread(target=self._drain_stderr, daemon=True).start()
+            while self.process.poll() is None:
+                if self.stop_event.is_set():
+                    self._kill_process()
+                    return False
+                time.sleep(1)
+            if self.process.returncode != 0:
+                tail = "\n".join(self._stderr_lines[-5:])
+                logger.debug(f"Re-codificación también falló: {tail}")
+                return False
+            return True
+        except Exception as exc:
+            logger.error(f"Error en re-codificación: {exc}")
+            return False
 
 
 class RadioStation:
@@ -270,6 +323,9 @@ class RadioStation:
         self._total_segments = 0
         self._last_segment_path: Optional[Path] = None
         self._segment_start_time: Optional[float] = None   # time.time() al iniciar segmento
+        self._segment_planned_secs: Optional[int] = None   # duración prevista del segmento actual
+        self._last_retry_logged = 0                        # usado por la GUI para el log
+        self.manual_mode = False   # True = grabación manual; el programador no interviene
 
     @staticmethod
     def _safe_name(name: str) -> str:
@@ -309,6 +365,7 @@ class RadioStation:
             )
 
             self._segment_start_time = time.time()
+            self._segment_planned_secs = int(seg_secs)
             recorder = SegmentRecorder(self.url, out_path, int(seg_secs), self._stop_event)
             self._current_recorder = recorder
             success = recorder.record()
@@ -387,6 +444,37 @@ class RadioStation:
     def is_active(self) -> bool:
         return self._active
 
+    # ── API pública de solo lectura para la GUI ──────────────────────────────
+
+    @property
+    def total_segments(self) -> int:
+        return self._total_segments
+
+    @property
+    def retry_count(self) -> int:
+        return self._retry_count
+
+    @property
+    def segment_start_time(self) -> Optional[float]:
+        return self._segment_start_time
+
+    @property
+    def segment_planned_secs(self) -> Optional[int]:
+        return self._segment_planned_secs
+
+    @property
+    def last_segment_path(self) -> Optional[Path]:
+        return self._last_segment_path
+
+    def active_temp_file(self) -> Optional[Path]:
+        """Fichero temporal .ts en crecimiento (solo HLS en curso), o None."""
+        rec = self._current_recorder
+        if rec and rec._is_hls(rec.url):
+            ts = rec._ts_path()
+            if ts.exists():
+                return ts
+        return None
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PROGRAMADOR
@@ -414,12 +502,26 @@ class TimeSlot:
         else:
             self.weekdays = set(range(7))  # Todos los días
 
+    def crosses_midnight(self) -> bool:
+        return self.end_time <= self.start_time
+
     def is_active_now(self) -> bool:
         now = datetime.now()
-        if now.weekday() not in self.weekdays:
-            return False
         current_t = now.time().replace(second=0, microsecond=0)
-        return self.start_time <= current_t < self.end_time
+
+        if not self.crosses_midnight():
+            if now.weekday() not in self.weekdays:
+                return False
+            return self.start_time <= current_t < self.end_time
+
+        # Franja que cruza medianoche (p.ej. 23:00–01:00):
+        # el tramo antes de medianoche pertenece al día de inicio;
+        # el tramo de madrugada pertenece al día ANTERIOR (día de inicio).
+        if current_t >= self.start_time:
+            return now.weekday() in self.weekdays
+        if current_t < self.end_time:
+            return (now.weekday() - 1) % 7 in self.weekdays
+        return False
 
     def next_start(self) -> Optional[datetime]:
         """Devuelve el próximo datetime en que debe arrancar este slot."""
@@ -473,6 +575,11 @@ class ScheduledStation:
     def _scheduler_loop(self):
         logger.info(f"📅 Programador activo para [bold]{self.station.name}[/bold]" if RICH else f"📅 Programador activo: {self.station.name}")
         while not self._stop_scheduler.is_set():
+            # Grabación manual en curso: el programador no arranca ni para nada
+            if self.station.manual_mode:
+                self._stop_scheduler.wait(timeout=5)
+                continue
+
             active = self._find_active_slot()
             if active and not self.station.is_active:
                 end_dt = active.end_datetime_today()
@@ -499,6 +606,7 @@ class ScheduledStation:
 
     def stop_scheduler(self):
         self._stop_scheduler.set()
+        self.station.manual_mode = False
         self.station.stop()
         if self._scheduler_thread:
             self._scheduler_thread.join(timeout=10)
